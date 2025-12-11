@@ -47,6 +47,9 @@ ObstacleTrackerNode::ObstacleTrackerNode() : Node("obstacle_tracker_node"), next
     this->declare_parameter("enable_sliding_window", true);
     this->declare_parameter("sliding_window_size", 3);  // 保持するフレーム数
     this->declare_parameter("min_voxel_observations", 2);  // ボクセルが有効と判定される最小観測回数
+
+    // フレーム設定パラメータ
+    this->declare_parameter("laser_frame", "livox_frame");  // LiDARフレーム名
     
     // パラメータの取得
     robot_processing_range_ = this->get_parameter("robot_processing_range").as_double();
@@ -75,7 +78,10 @@ ObstacleTrackerNode::ObstacleTrackerNode() : Node("obstacle_tracker_node"), next
     enable_sliding_window_ = this->get_parameter("enable_sliding_window").as_bool();
     sliding_window_size_ = this->get_parameter("sliding_window_size").as_int();
     min_voxel_observations_ = this->get_parameter("min_voxel_observations").as_int();
-    
+
+    // フレーム設定パラメータ取得
+    laser_frame_ = this->get_parameter("laser_frame").as_string();
+
     // パラメータ検証
     validateParameters();
     
@@ -100,9 +106,10 @@ ObstacleTrackerNode::ObstacleTrackerNode() : Node("obstacle_tracker_node"), next
         RCLCPP_INFO(this->get_logger(), "DBSCAN params - base_eps: %.2f, min_points: %d, adaptive_factor: %.3f", 
                    dbscan_base_eps_, dbscan_min_points_, distance_adaptive_factor_);
     }
-    RCLCPP_INFO(this->get_logger(), "Sliding window: %s (size: %d frames, min_obs: %d)", 
-               enable_sliding_window_ ? "enabled" : "disabled", 
+    RCLCPP_INFO(this->get_logger(), "Sliding window: %s (size: %d frames, min_obs: %d)",
+               enable_sliding_window_ ? "enabled" : "disabled",
                sliding_window_size_, min_voxel_observations_);
+    RCLCPP_INFO(this->get_logger(), "Laser frame: %s", laser_frame_.c_str());
 }
 
 void ObstacleTrackerNode::validateParameters()
@@ -485,8 +492,8 @@ std::vector<Cluster> ObstacleTrackerNode::clusterPoints(const std::vector<Point3
         // 最小点数チェック （デバッグ情報追加）
         if (static_cast<int>(cluster.points.size()) >= min_cluster_points_) {
             Point3D laser_centroid = calculateCentroid(cluster.points);
-            // lidar_linkフレームからmapフレームに変換（統一された時刻使用）
-            Point3D map_centroid = transformPointToMap(laser_centroid, "lidar_link", timestamp);
+            // LiDARフレームからmapフレームに変換（統一された時刻使用）
+            Point3D map_centroid = transformPointToMap(laser_centroid, laser_frame_, timestamp);
             
             // TF変換が有効かチェック
             if (std::isfinite(map_centroid.x) && std::isfinite(map_centroid.y) && std::isfinite(map_centroid.z)) {
@@ -580,7 +587,7 @@ std::vector<Cluster> ObstacleTrackerNode::adaptiveDBSCANCluster(const std::vecto
             }
             
             Point3D laser_centroid = calculateCentroid(cluster.points);
-            cluster.centroid = transformPointToMap(laser_centroid, "lidar_link", timestamp);
+            cluster.centroid = transformPointToMap(laser_centroid, laser_frame_, timestamp);
             clusters.push_back(cluster);
         }
     }
@@ -745,7 +752,7 @@ visualization_msgs::msg::MarkerArray ObstacleTrackerNode::createConnectedMarkerA
             if (enable_sliding_window_) {
                 map_point = point;  // 既にmapフレーム座標
             } else {
-                map_point = transformPointToMap(point, "lidar_link", timestamp);
+                map_point = transformPointToMap(point, laser_frame_, timestamp);
             }
             
             // ボクセル位置で重複チェック（mapフレーム座標で）
@@ -889,7 +896,7 @@ void ObstacleTrackerNode::updateSlidingWindow(const std::vector<Point3D>& points
     // ボクセル履歴を更新（mapフレームに変換して保存）
     for (const auto& point : points) {
         // 各点をmapフレームに変換（観測時点のTF使用）
-        Point3D map_point = transformPointToMap(point, "lidar_link", timestamp);
+        Point3D map_point = transformPointToMap(point, laser_frame_, timestamp);
         
         // mapフレーム座標でボクセル位置を計算
         int vx = static_cast<int>(std::round(map_point.x / voxel_size_));
@@ -978,7 +985,7 @@ visualization_msgs::msg::MarkerArray ObstacleTrackerNode::createMarkerArray(
         // クラスタ内の各点（ボクセル）に対して四角形マーカーを作成
         for (const auto& point : cluster.points) {
             // 各ボクセルの位置をmapフレームに変換（統一された時刻使用）
-            Point3D map_point = transformPointToMap(point, "lidar_link", timestamp);
+            Point3D map_point = transformPointToMap(point, laser_frame_, timestamp);
             
             visualization_msgs::msg::Marker marker;
             marker.header.frame_id = "map";
@@ -1087,9 +1094,9 @@ Point3D ObstacleTrackerNode::transformPointToMap(const Point3D& point, const std
 Point3D ObstacleTrackerNode::getRobotVelocity()
 {
     try {
-        // base_footprintの現在位置をmapフレームで取得
-        geometry_msgs::msg::TransformStamped transform = 
-            tf_buffer_->lookupTransform("map", "base_footprint", tf2::TimePointZero);
+        // base_linkの現在位置をmapフレームで取得
+        geometry_msgs::msg::TransformStamped transform =
+            tf_buffer_->lookupTransform("map", "base_link", tf2::TimePointZero);
         
         Point3D current_position(
             transform.transform.translation.x,
@@ -1125,7 +1132,7 @@ Point3D ObstacleTrackerNode::getRobotVelocity()
         
     } catch (const tf2::TransformException& ex) {
         RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
-            "ロボット位置取得に失敗しました (base_footprint -> map): %s", ex.what());
+            "ロボット位置取得に失敗しました (base_link -> map): %s", ex.what());
         
         // 変換に失敗した場合は前回の速度を返す
         return current_robot_velocity_;

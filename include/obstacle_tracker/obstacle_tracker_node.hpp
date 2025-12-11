@@ -130,6 +130,9 @@ private:
     bool enable_sliding_window_;      // スライディングウィンドウの有効/無効
     int sliding_window_size_;         // 保持するフレーム数
     int min_voxel_observations_;      // ボクセルが有効と判定される最小観測回数
+
+    // フレーム設定
+    std::string laser_frame_;         // LiDARフレーム名
     
     // パラメータ検証用定数
     static constexpr double MIN_PROCESSING_RANGE = 0.1;
